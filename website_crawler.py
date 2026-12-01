@@ -122,14 +122,21 @@ def find_contact_links(soup: BeautifulSoup, base_url: str) -> list[str]:
     return sorted(scored, key=lambda u: -scored[u])[:3]
 
 
+MAX_EMAILS_PER_COMPANY = 3
+
+
 def rank_emails(emails: list[str], website: str) -> list[str]:
-    """Emails on the business's own domain first; drop website-builder/system emails."""
+    """The business's own-domain emails, best first. Keeps the output tight:
+    when the site shows its own-domain email(s) we return only those (the stray
+    gmail/vendor addresses alongside them are almost always noise); otherwise we
+    return the remaining addresses. Capped so one cell never fills with addresses."""
     site = _host(website)
     platform = ("wix.com", "squarespace.com", "godaddy.com", "weebly.com", "sentry",
                 "duda.co", "mysite.com", "email.com", "test.com")
     keep = [e for e in emails if not any(p in e.split("@")[-1] for p in platform)]
     own = [e for e in keep if site and e.split("@")[-1].removeprefix("www.").endswith(site)]
-    return own + [e for e in keep if e not in own]
+    chosen = own if own else keep
+    return chosen[:MAX_EMAILS_PER_COMPANY]
 
 
 _HEADERS = {
