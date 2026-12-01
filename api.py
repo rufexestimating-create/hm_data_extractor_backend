@@ -437,6 +437,8 @@ async def _pages_stage(fetcher, url, is_houzz, max_pages, start_page=1):
     chrome = set()
     seen_keys = set()
     seen_pages = set()
+    page_sigs: list[set] = []
+    dynamic_from = 0
     page_url = url
     page_num = 1
 
@@ -467,6 +469,16 @@ async def _pages_stage(fetcher, url, is_houzz, max_pages, start_page=1):
                         res, html = res2, bhtml
             chrome |= res["chrome_hosts"]
             page_cards = res["records"]
+
+        # A page that repeats an earlier one means the page link doesn't really move the
+        # list (the site pages by JavaScript and ignores the URL) - page by clicking instead.
+        sig = {c["profile_url"] or ("name:" + (c.get("name") or "").lower()) for c in page_cards}
+        repeated = bool(sig) and any(len(sig & old) >= 0.6 * len(sig) for old in page_sigs)
+        page_sigs.append(sig)
+        if repeated and not is_houzz:
+            _log(f"  Page {page_num} link repeats an earlier page - switching to clicking through pages in the browser...")
+            dynamic_from = page_num
+            break
 
         added = 0
         if page_num < start_page:
@@ -508,39 +520,7 @@ async def _pages_stage(fetcher, url, is_houzz, max_pages, start_page=1):
 
         if go_dynamic:
             _log("  Next pages load by clicking/scrolling - continuing in the browser...")
-            pages = fetcher.iter_dynamic_pages(url, start_page=resume_from)
-            stale = 0
-            try:
-                async for num, dhtml in pages:
-                    await _await_unpause()
-                    if job.stop_event and job.stop_event.is_set():
-                        break
-                    if max_pages and num > max_pages:
-                        _log(f"  Reached page limit ({max_pages})")
-                        break
-                    dres = await asyncio.to_thread(sd.analyze_list, dhtml, url, chrome)
-                    chrome |= dres["chrome_hosts"]
-                    added = 0
-                    if num < start_page:
-                        added = len(dres["records"])
-                        _log(f"  Page {num}: {added} companies (skipping to page {start_page})")
-                    else:
-                        for c in dres["records"]:
-                            key = c["profile_url"] or ("name:" + (c.get("name") or "").lower())
-                            if key not in seen_keys:
-                                seen_keys.add(key)
-                                cards.append(c)
-                                added += 1
-                        _log(f"  Page {num}: {added} new companies (Total: {len(cards)})")
-                    job.progress = min(15, 15 * num / max(max_pages or 10, 1))
-                    stale = stale + 1 if (added == 0 and num >= start_page) else 0
-                    if stale >= 3:
-                        _log("  3 stale pages in a row - stopping")
-                        break
-            except Exception as e:
-                _log(f"  Dynamic pagination error: {type(e).__name__}: {e}")
-            finally:
-                await pages.aclose()
+            dynamic_from = resume_from
             break
 
         if next_url and next_url not in seen_pages and (added or page_num == 1 or page_num < start_page):
@@ -550,6 +530,43 @@ async def _pages_stage(fetcher, url, is_houzz, max_pages, start_page=1):
         else:
             _log(f"  Last page reached (Page {page_num})")
             break
+
+    if dynamic_from and not (job.stop_event and job.stop_event.is_set()):
+        if dynamic_from < start_page:
+            _log(f"  Clicking through pages {dynamic_from}-{start_page - 1} to reach page {start_page}...")
+        pages = fetcher.iter_dynamic_pages(url, start_page=dynamic_from)
+        stale = 0
+        try:
+            async for num, dhtml in pages:
+                await _await_unpause()
+                if job.stop_event and job.stop_event.is_set():
+                    break
+                if max_pages and num > max_pages:
+                    _log(f"  Reached page limit ({max_pages})")
+                    break
+                dres = await asyncio.to_thread(sd.analyze_list, dhtml, url, chrome)
+                chrome |= dres["chrome_hosts"]
+                added = 0
+                if num < start_page:
+                    added = len(dres["records"])
+                    _log(f"  Page {num}: {added} companies (skipping to page {start_page})")
+                else:
+                    for c in dres["records"]:
+                        key = c["profile_url"] or ("name:" + (c.get("name") or "").lower())
+                        if key not in seen_keys:
+                            seen_keys.add(key)
+                            cards.append(c)
+                            added += 1
+                    _log(f"  Page {num}: {added} new companies (Total: {len(cards)})")
+                job.progress = min(15, 15 * num / max(max_pages or 10, 1))
+                stale = stale + 1 if (added == 0 and num >= start_page) else 0
+                if stale >= 3:
+                    _log("  3 stale pages in a row - stopping")
+                    break
+        except Exception as e:
+            _log(f"  Dynamic pagination error: {type(e).__name__}: {e}")
+        finally:
+            await pages.aclose()
 
     return cards, chrome
 
