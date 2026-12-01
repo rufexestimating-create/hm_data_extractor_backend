@@ -65,6 +65,7 @@ class Job:
         self.progress: float = 0
         self.status = "idle"
         self.stop_event: asyncio.Event | None = None
+        self.pause_event: asyncio.Event | None = None
         self.batch_id = ""
         self.fast = True
 
@@ -85,6 +86,15 @@ def J() -> Job:
 
 def _log(msg: str):
     J().logs.append(msg)
+
+
+async def _await_unpause():
+    """Block until the pause flag is cleared (or stop is signalled)."""
+    job = J()
+    while job.pause_event and job.pause_event.is_set():
+        if job.stop_event and job.stop_event.is_set():
+            return
+        await asyncio.sleep(0.3)
 
 
 def _backup_name(url: str) -> str:
@@ -169,7 +179,7 @@ async def stream_progress(user: dict = Depends(current_user)):
                 last_log = len(job.logs)
                 last_progress = current_progress
 
-            if job.status in ("done", "stopped", "error"):
+            if job.status in ("done", "stopped", "error") and not (job.pause_event and job.pause_event.is_set()):
                 yield {
                     "event": "complete",
                     "data": json.dumps({
@@ -190,7 +200,7 @@ async def stream_progress(user: dict = Depends(current_user)):
 @app.post("/api/extract")
 async def start_extraction(req: ExtractionRequest, user: dict = Depends(current_user)):
     job = job_for(user["id"])
-    if job.status == "running":
+    if job.status in ("running", "paused"):
         raise HTTPException(400, "Extraction already running")
 
     start_page = req.start_page or 1
@@ -205,6 +215,7 @@ async def start_extraction(req: ExtractionRequest, user: dict = Depends(current_
     job.progress = 0
     job.status = "running"
     job.stop_event = asyncio.Event()
+    job.pause_event = asyncio.Event()
     job.batch_id = supabase_db.generate_batch_id()
     job.fast = req.fast
 
@@ -215,10 +226,36 @@ async def start_extraction(req: ExtractionRequest, user: dict = Depends(current_
 @app.post("/api/stop")
 async def stop_extraction(user: dict = Depends(current_user)):
     job = job_for(user["id"])
-    if job.stop_event and job.status == "running":
+    if job.stop_event and job.status in ("running", "paused"):
+        if job.pause_event and job.pause_event.is_set():
+            job.pause_event.clear()
         job.stop_event.set()
         return {"message": "Stop signal sent"}
     raise HTTPException(400, "No extraction running")
+
+
+@app.post("/api/pause")
+async def pause_extraction(user: dict = Depends(current_user)):
+    job = job_for(user["id"])
+    if job.status == "running" and job.pause_event is not None:
+        job.pause_event.set()
+        job.status = "paused"
+        _job_ctx.set(job)
+        _log("Extraction paused")
+        return {"message": "Extraction paused"}
+    raise HTTPException(400, "No running extraction to pause")
+
+
+@app.post("/api/resume")
+async def resume_extraction(user: dict = Depends(current_user)):
+    job = job_for(user["id"])
+    if job.status == "paused" and job.pause_event is not None:
+        job.pause_event.clear()
+        job.status = "running"
+        _job_ctx.set(job)
+        _log("Extraction resumed")
+        return {"message": "Extraction resumed"}
+    raise HTTPException(400, "No paused extraction to resume")
 
 
 # ── Saved data (always limited to the signed-in user) ──
@@ -333,6 +370,7 @@ async def _run_extraction(job: Job, url: str, fast: bool, max_pages: int | None,
             _log("Step 1: Crawling directory pages...")
             cards, chrome = await _pages_stage(fetcher, url, is_houzz, max_pages, start_page)
 
+            await _await_unpause()
             if job.stop_event.is_set():
                 job.status = "stopped"
                 _save_results(url)
@@ -350,6 +388,7 @@ async def _run_extraction(job: Job, url: str, fast: bool, max_pages: int | None,
             _log(f"Step 2: Opening {len(cards)} company pages ({workers} at a time)...")
             await _profiles_stage(fetcher, cards, url, fast, chrome)
 
+            await _await_unpause()
             if job.stop_event.is_set():
                 job.status = "stopped"
                 _save_results(url)
@@ -402,6 +441,7 @@ async def _pages_stage(fetcher, url, is_houzz, max_pages, start_page=1):
     page_num = 1
 
     while page_url and page_url not in seen_pages:
+        await _await_unpause()
         if job.stop_event and job.stop_event.is_set():
             break
         seen_pages.add(page_url)
@@ -472,6 +512,7 @@ async def _pages_stage(fetcher, url, is_houzz, max_pages, start_page=1):
             stale = 0
             try:
                 async for num, dhtml in pages:
+                    await _await_unpause()
                     if job.stop_event and job.stop_event.is_set():
                         break
                     if max_pages and num > max_pages:
@@ -540,6 +581,7 @@ async def _profiles_stage(fetcher, cards, list_url, fast, chrome):
 
     async def work(c):
         nonlocal done_count
+        await _await_unpause()
         if job.stop_event and job.stop_event.is_set():
             return
         if not c["profile_url"]:
