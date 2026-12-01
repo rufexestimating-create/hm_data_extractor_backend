@@ -411,6 +411,7 @@ async def _run_extraction(job: Job, url: str, fast: bool, max_pages: int | None,
                     await enrich_records_with_websites(
                         todo, concurrency=10, progress_callback=on_done,
                         browser_fetch=fetcher.fetch_browser)
+                    _drop_shared_emails()
 
             # Deduplicate
             _deduplicate()
@@ -441,6 +442,16 @@ async def _pages_stage(fetcher, url, is_houzz, max_pages, start_page=1):
     dynamic_from = 0
     page_url = url
     page_num = 1
+    # Denominator for the (0-15%) "gathering pages" progress slice: the farthest page we
+    # expect to need (the page range's end, or the page we're catching up to), growing if
+    # we end up needing more pages than expected - so it keeps moving instead of pinning
+    # at the cap for a long catch-up (e.g. "From page 50") and looking stuck.
+    page_target = max(max_pages or 0, start_page, 10)
+
+    def _page_progress(num):
+        nonlocal page_target
+        page_target = max(page_target, num)
+        return min(15, 15 * num / page_target)
 
     while page_url and page_url not in seen_pages:
         await _await_unpause()
@@ -492,7 +503,7 @@ async def _pages_stage(fetcher, url, is_houzz, max_pages, start_page=1):
                     cards.append(c)
                     added += 1
             _log(f"  Page {page_num}: {added} new companies (Total: {len(cards)})")
-        job.progress = min(15, 15 * page_num / max(max_pages or 10, 1))
+        job.progress = _page_progress(page_num)
 
         if max_pages and page_num >= max_pages:
             _log(f"  Reached page limit ({max_pages})")
@@ -558,7 +569,7 @@ async def _pages_stage(fetcher, url, is_houzz, max_pages, start_page=1):
                             cards.append(c)
                             added += 1
                     _log(f"  Page {num}: {added} new companies (Total: {len(cards)})")
-                job.progress = min(15, 15 * num / max(max_pages or 10, 1))
+                job.progress = _page_progress(num)
                 stale = stale + 1 if (added == 0 and num >= start_page) else 0
                 if stale >= 3:
                     _log("  3 stale pages in a row - stopping")
@@ -640,6 +651,33 @@ async def _profiles_stage(fetcher, cards, list_url, fast, chrome):
             async with sem:
                 await work(c)
         await asyncio.gather(*(limited(c) for c in need))
+
+
+def _drop_shared_emails(min_hits: int = 3, min_total: int = 6):
+    """An address that turns up for several DIFFERENT companies in this run is a
+    shared widget/ad-network mailbox embedded site-wide (common when a site has no
+    email of its own and the crawler falls back to 'every address on the page') -
+    not any one business's real contact. A real mailbox essentially never belongs
+    to more than a couple of unrelated companies, so drop anything that repeats."""
+    job = J()
+    if len(job.results) < min_total:
+        return
+    freq = Counter()
+    for r in job.results:
+        for e in dict.fromkeys((r.get("emails") or [])):
+            freq[e.strip().lower()] += 1
+    shared = {e for e, n in freq.items() if n >= min_hits}
+    if not shared:
+        return
+    removed = 0
+    for r in job.results:
+        emails = r.get("emails") or []
+        kept = [e for e in emails if e.strip().lower() not in shared]
+        removed += len(emails) - len(kept)
+        if kept != emails:
+            r["emails"] = kept
+    if removed:
+        _log(f"Removed {removed} shared email(s) that appeared across multiple companies (not a real contact)")
 
 
 def _deduplicate():

@@ -39,6 +39,21 @@ def decode_cloudflare_email(cf_hex: str) -> str:
         return ""
 
 
+def dedupe_emails(emails: list[str]) -> list[str]:
+    """Case-insensitively dedupe while keeping the first-seen spelling and order.
+    Different stages (directory profile page, external website crawl) can turn up
+    the same address in different letter-casing; a plain string dedupe misses that
+    and the same mailbox ends up listed twice."""
+    seen = set()
+    out = []
+    for e in emails:
+        key = (e or "").strip().lower()
+        if key and key not in seen:
+            seen.add(key)
+            out.append(e.strip())
+    return out
+
+
 def clean_emails(raw_emails: list[str]) -> list[str]:
     """Deduplicate and clean email list, filtering out assets and generic template emails."""
     valid = []
@@ -285,7 +300,7 @@ async def enrich_records_with_websites(
                         session, website, limited_browser if browser_fetch else None)
                     if res["emails"]:
                         existing = record.get("emails", [])
-                        record["emails"] = list(dict.fromkeys(res["emails"] + existing))
+                        record["emails"] = dedupe_emails(res["emails"] + existing)[:MAX_EMAILS_PER_COMPANY]
                     record["contact_page"] = res["contact_page"]
                     record["website_status"] = res["status"]
                 except Exception:
