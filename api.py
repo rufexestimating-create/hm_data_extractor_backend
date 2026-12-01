@@ -429,17 +429,16 @@ async def _pages_stage(fetcher, url, is_houzz, max_pages, start_page=1):
             page_cards = res["records"]
 
         added = 0
-        for c in page_cards:
-            key = c["profile_url"] or ("name:" + (c.get("name") or "").lower())
-            if key not in seen_keys:
-                seen_keys.add(key)
-                added += 1
-                if page_num >= start_page:
-                    cards.append(c)
-
         if page_num < start_page:
-            _log(f"  Page {page_num}: {added} companies found (skipped - before start page {start_page})")
+            added = len(page_cards)
+            _log(f"  Page {page_num}: {added} companies (skipping to page {start_page})")
         else:
+            for c in page_cards:
+                key = c["profile_url"] or ("name:" + (c.get("name") or "").lower())
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    cards.append(c)
+                    added += 1
             _log(f"  Page {page_num}: {added} new companies (Total: {len(cards)})")
         job.progress = min(15, 15 * page_num / max(max_pages or 10, 1))
 
@@ -481,19 +480,19 @@ async def _pages_stage(fetcher, url, is_houzz, max_pages, start_page=1):
                     dres = await asyncio.to_thread(sd.analyze_list, dhtml, url, chrome)
                     chrome |= dres["chrome_hosts"]
                     added = 0
-                    for c in dres["records"]:
-                        key = c["profile_url"] or ("name:" + (c.get("name") or "").lower())
-                        if key not in seen_keys:
-                            seen_keys.add(key)
-                            added += 1
-                            if num >= start_page:
-                                cards.append(c)
                     if num < start_page:
-                        _log(f"  Page {num}: {added} companies found (skipped - before start page {start_page})")
+                        added = len(dres["records"])
+                        _log(f"  Page {num}: {added} companies (skipping to page {start_page})")
                     else:
+                        for c in dres["records"]:
+                            key = c["profile_url"] or ("name:" + (c.get("name") or "").lower())
+                            if key not in seen_keys:
+                                seen_keys.add(key)
+                                cards.append(c)
+                                added += 1
                         _log(f"  Page {num}: {added} new companies (Total: {len(cards)})")
                     job.progress = min(15, 15 * num / max(max_pages or 10, 1))
-                    stale = stale + 1 if added == 0 else 0
+                    stale = stale + 1 if (added == 0 and num >= start_page) else 0
                     if stale >= 3:
                         _log("  3 stale pages in a row - stopping")
                         break
@@ -503,7 +502,7 @@ async def _pages_stage(fetcher, url, is_houzz, max_pages, start_page=1):
                 await pages.aclose()
             break
 
-        if next_url and next_url not in seen_pages and (added or page_num == 1):
+        if next_url and next_url not in seen_pages and (added or page_num == 1 or page_num < start_page):
             page_url = next_url
             page_num += 1
             await asyncio.sleep(config.DELAY_BETWEEN_REQUESTS)
