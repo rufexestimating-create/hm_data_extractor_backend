@@ -373,6 +373,9 @@ async def _run_extraction(job: Job, url: str, fast: bool, max_pages: int | None,
                         todo, concurrency=10, progress_callback=on_done,
                         browser_fetch=fetcher.fetch_browser)
 
+            # Deduplicate
+            _deduplicate()
+
             # Save
             _save_results(url)
             _compute_stats()
@@ -581,6 +584,27 @@ async def _profiles_stage(fetcher, cards, list_url, fast, chrome):
         await asyncio.gather(*(limited(c) for c in need))
 
 
+def _deduplicate():
+    job = J()
+    if not job.results:
+        return
+    seen = set()
+    unique = []
+    for rec in job.results:
+        url_key = (rec.get("page_url") or "").strip().lower()
+        name_key = (rec.get("name") or "").strip().lower()
+        key = url_key or name_key
+        if not key or key not in seen:
+            if key:
+                seen.add(key)
+            unique.append(rec)
+    removed = len(job.results) - len(unique)
+    if removed:
+        _log(f"Removed {removed} duplicate companies (kept {len(unique)} unique)")
+        job.results = unique
+    job.stats["duplicates_removed"] = removed
+
+
 def _save_results(url: str):
     job = J()
     if not job.results:
@@ -625,6 +649,7 @@ def _compute_stats():
         "with_email": sum(1 for r in results if r.get("emails")),
         "with_phone": sum(1 for r in results if r.get("phones") or r.get("phone")),
         "with_license": sum(1 for r in results if r.get("license")),
+        "duplicates_removed": job.stats.get("duplicates_removed", 0),
         "sources": dict(Counter(
             r.get("website_source") for r in results if r.get("website_source")
         )),
