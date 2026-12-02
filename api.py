@@ -66,6 +66,7 @@ class Job:
         self.status = "idle"
         self.stop_event: asyncio.Event | None = None
         self.pause_event: asyncio.Event | None = None
+        self.blocked = False
         self.batch_id = ""
         self.fast = True
 
@@ -216,6 +217,7 @@ async def start_extraction(req: ExtractionRequest, user: dict = Depends(current_
     job.status = "running"
     job.stop_event = asyncio.Event()
     job.pause_event = asyncio.Event()
+    job.blocked = False
     job.batch_id = supabase_db.generate_batch_id()
     job.fast = req.fast
 
@@ -377,7 +379,8 @@ async def _run_extraction(job: Job, url: str, fast: bool, max_pages: int | None,
                 return
 
             if not cards:
-                _log("No companies found on this page.")
+                if not job.blocked:
+                    _log("No companies found on this page.")
                 job.status = "error"
                 return
 
@@ -464,7 +467,12 @@ async def _pages_stage(fetcher, url, is_houzz, max_pages, start_page=1):
         if not html and via == "http":
             html = await fetcher.fetch_browser(page_url)
         if not html:
-            _log(f"  Failed to load Page {page_num}")
+            if urlparse(page_url).netloc.lower() in fetcher.browser_hosts:
+                _log(f"  Page {page_num} is behind a bot check (\"Just a moment...\" / \"Verify you are human\"). "
+                     "This website blocks automatic tools, so it can't be extracted - open it manually or use another directory.")
+                job.blocked = True
+            else:
+                _log(f"  Failed to load Page {page_num} (the website didn't respond or the link is wrong)")
             break
 
         if is_houzz:
