@@ -25,6 +25,12 @@ USER_AGENT = (
 # Set to False to keep only websites the directory itself shows.
 INFER_WEBSITE_FROM_EMAIL = True
 
+# --- AI page-pattern reader ---
+# Before extracting, the AI looks at the page layout once (needs ANTHROPIC_API_KEY in .env;
+# each run costs a little). Without a key the normal engine is used.
+AI_ENABLED = True
+AI_MODEL = "claude-opus-5-5"
+
 # --- Output Settings ---
 OUTPUT_DIR = "output"
 DEFAULT_FILENAME = "extracted_data"

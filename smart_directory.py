@@ -998,6 +998,27 @@ def _record_website(m: _Member, name: str, dir_domain: str, chrome_hosts: set | 
     return best if best[1] >= 30 else ("", best[1], best[2])
 
 
+def card_contacts(m: _Member) -> tuple[list[str], str, str]:
+    """(e-mails, phone, US state) shown inside one company's card."""
+    emails = []
+    phone = ""
+    for root in [m.el] + m.extra:
+        for a in ([root] if root.name == "a" else []) + root.find_all("a", href=True):
+            h = (a.get("href") or "").strip()
+            bare = re.fullmatch(r"[\w.+-]+@[\w-]+(\.[\w-]+)+", h)       # 'info@abc.com' without mailto:
+            if h.lower().startswith("mailto:") or bare:
+                e = unquote(h[7:] if not bare else h).split("?")[0].strip().lower()
+                if "@" in e and e not in emails:
+                    emails.append(e)
+            elif h.lower().startswith("tel:") and not phone:
+                phone = _norm_space(a.get_text(" ")) or h[4:]
+    if not phone:
+        mm = _PHONE.search(m.text)
+        phone = mm.group(0) if mm else ""
+    st = _STATE_ZIP.search(m.text)
+    return emails, phone, st.group(1) if st and st.group(1) in _US_STATES else ""
+
+
 def _find_groups(soup: BeautifulSoup, page_url: str, dir_domain: str, link_cache: dict) -> list:
     """All blocks of repeated company cards on the page: [(score, parent, members, info)]."""
     groups = []
@@ -1087,22 +1108,7 @@ def analyze_list(html: str, page_url: str, chrome_hosts: set | None = None) -> d
                 if web and wsc > old["website_score"]:
                     old.update(website=web, website_score=wsc, website_why=why)
                 continue
-            emails = []
-            phone = ""
-            for root in [m.el] + m.extra:
-                for a in ([root] if root.name == "a" else []) + root.find_all("a", href=True):
-                    h = (a.get("href") or "").strip()
-                    bare = re.fullmatch(r"[\w.+-]+@[\w-]+(\.[\w-]+)+", h)       # 'info@abc.com' without mailto:
-                    if h.lower().startswith("mailto:") or bare:
-                        e = unquote(h[7:] if not bare else h).split("?")[0].strip().lower()
-                        if "@" in e and e not in emails:
-                            emails.append(e)
-                    elif h.lower().startswith("tel:") and not phone:
-                        phone = _norm_space(a.get_text(" ")) or h[4:]
-            if not phone:
-                mm = _PHONE.search(m.text)
-                phone = mm.group(0) if mm else ""
-            st = _STATE_ZIP.search(m.text)
+            emails, phone, state = card_contacts(m)
             rec = {
                 "name": name,
                 "profile_url": m.primary or "",
@@ -1111,7 +1117,7 @@ def analyze_list(html: str, page_url: str, chrome_hosts: set | None = None) -> d
                 "website_why": why,
                 "phone": phone,
                 "emails": emails,
-                "state": st.group(1) if st and st.group(1) in _US_STATES else "",
+                "state": state,
             }
             seen[key] = rec
             records.append(rec)
@@ -1456,6 +1462,11 @@ def page_is_fuller(browser_html: str, plain_html: str) -> bool:
     bt, bl = _visible_size(browser_html)
     pt, pl = _visible_size(plain_html)
     return bt > pt * 1.3 + 300 or bl > pl + 15
+
+
+def has_more_text(browser_html: str, plain_html: str) -> bool:
+    """Did JavaScript add any visible content at all?"""
+    return _visible_size(browser_html)[0] > _visible_size(plain_html)[0] + 40
 
 
 def looks_js_rendered(html: str) -> bool:
