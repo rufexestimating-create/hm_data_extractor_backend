@@ -23,10 +23,9 @@ from fastapi.responses import StreamingResponse
 from browser import PageFetcher
 from directory_parser import find_listing_links
 import smart_directory as sd
-import ai_pattern
 from extractor import extract_all
 from exporter import save_csv, save_excel
-from website_crawler import enrich_records_with_websites, clean_emails, dedupe_emails
+from website_crawler import enrich_records_with_websites
 import config
 import supabase_db
 import user_auth
@@ -363,9 +362,6 @@ async def _run_extraction(job: Job, url: str, fast: bool, max_pages: int | None,
         _log("DEEP MODE: All Data + Website Crawl for Emails")
 
     is_houzz = "houzz.com" in url
-    if not is_houzz:
-        _log(f"AI page reader: ON ({config.AI_MODEL})" if ai_pattern.enabled()
-             else "AI page reader: OFF (add ANTHROPIC_API_KEY to .env to turn it on)")
     workers = config.HOUZZ_WORKERS if is_houzz else config.CONCURRENT_WORKERS
 
     try:
@@ -393,7 +389,7 @@ async def _run_extraction(job: Job, url: str, fast: bool, max_pages: int | None,
 
             # Step 2: Visit company pages for website
             _log(f"Step 2: Opening {len(cards)} company pages ({workers} at a time)...")
-            await _profiles_stage(fetcher, cards, url, fast, chrome, use_ai=not is_houzz and ai_pattern.enabled())
+            await _profiles_stage(fetcher, cards, url, fast, chrome)
 
             await _await_unpause()
             if job.stop_event.is_set():
@@ -421,7 +417,7 @@ async def _run_extraction(job: Job, url: str, fast: bool, max_pages: int | None,
                     _drop_shared_emails()
 
             # Deduplicate
-            _deduplicate(url)
+            _deduplicate()
 
             # Save
             _save_results(url)
@@ -460,30 +456,6 @@ async def _pages_stage(fetcher, url, is_houzz, max_pages, start_page=1):
         page_target = max(page_target, num)
         return min(15, 15 * num / page_target)
 
-    recipe = None              # the AI's pattern for this directory
-    study = not is_houzz and ai_pattern.enabled()
-    list_in_browser = False
-    click_mode = False         # companies open only by clicking (no links)
-
-    async def _read_list(html, page_url):
-        res = await asyncio.to_thread(sd.analyze_list, html, page_url, chrome)
-        if recipe:
-            found = await asyncio.to_thread(ai_pattern.apply_list, html, page_url, recipe, chrome)
-            # fall back to the normal engine only when it clearly sees a list the pattern missed
-            if found or len(res["records"]) < 3:
-                res["records"] = found
-        return res
-
-    def _add(records):
-        added = 0
-        for c in records:
-            key = c["profile_url"] or ("name:" + (c.get("name") or "").lower())
-            if key not in seen_keys:
-                seen_keys.add(key)
-                cards.append(c)
-                added += 1
-        return added
-
     while page_url and page_url not in seen_pages:
         await _await_unpause()
         if job.stop_event and job.stop_event.is_set():
@@ -491,7 +463,7 @@ async def _pages_stage(fetcher, url, is_houzz, max_pages, start_page=1):
         seen_pages.add(page_url)
         _log(f"  Page {page_num}: {page_url[:80]}...")
 
-        html, via = await fetcher.fetch_ex(page_url, prefer_browser=list_in_browser)
+        html, via = await fetcher.fetch_ex(page_url)
         if not html and via == "http":
             html = await fetcher.fetch_browser(page_url)
         if not html:
@@ -507,24 +479,11 @@ async def _pages_stage(fetcher, url, is_houzz, max_pages, start_page=1):
             page_cards = [{"name": "", "profile_url": l, "website": ""}
                           for l in find_listing_links(html, page_url)]
         else:
-            if study:                       # first page: let the AI work out the pattern
-                study = False
-                rules = (await asyncio.to_thread(sd.analyze_list, html, page_url, chrome))["records"]
-                # the AI must see what a visitor sees: use the browser's page when JavaScript builds the list
-                if via == "http" and (not rules or sd.looks_js_rendered(html)):
-                    bhtml = await fetcher.fetch_browser(page_url)
-                    if bhtml and (sd.page_is_fuller(bhtml, html) or (not rules and sd.has_more_text(bhtml, html))):
-                        html, via, list_in_browser = bhtml, "browser", True
-                        rules = (await asyncio.to_thread(sd.analyze_list, html, page_url, chrome))["records"]
-                recipe = await ai_pattern.learn_list(html, page_url, rules, _log)
-                if recipe and recipe["open_method"] == "click":
-                    click_mode, dynamic_from = True, 1
-                    break
-            res = await _read_list(html, page_url)
+            res = await asyncio.to_thread(sd.analyze_list, html, page_url, chrome)
             if not res["records"] and via == "http":
                 bhtml = await fetcher.fetch_browser(page_url)
                 if bhtml:
-                    res2 = await _read_list(bhtml, page_url)
+                    res2 = await asyncio.to_thread(sd.analyze_list, bhtml, page_url, chrome)
                     if res2["records"]:
                         res, html = res2, bhtml
             chrome |= res["chrome_hosts"]
@@ -545,7 +504,12 @@ async def _pages_stage(fetcher, url, is_houzz, max_pages, start_page=1):
             added = len(page_cards)
             _log(f"  Page {page_num}: {added} companies (skipping to page {start_page})")
         else:
-            added = _add(page_cards)
+            for c in page_cards:
+                key = c["profile_url"] or ("name:" + (c.get("name") or "").lower())
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    cards.append(c)
+                    added += 1
             _log(f"  Page {page_num}: {added} new companies (Total: {len(cards)})")
         job.progress = _page_progress(page_num)
 
@@ -558,14 +522,7 @@ async def _pages_stage(fetcher, url, is_houzz, max_pages, start_page=1):
             from directory_parser import find_next_page
             next_url = find_next_page(html, page_url, listings_count=added)
         else:
-            next_url, needs_click = None, False
-            if recipe:
-                next_url, needs_click = ai_pattern.next_page(html, page_url, recipe)
-                how = "ai"
-            if not next_url or next_url in seen_pages:
-                next_url, how = sd.find_next_page(html, page_url, len(page_cards))
-                if not next_url and needs_click:
-                    how = "js"
+            next_url, how = sd.find_next_page(html, page_url, len(page_cards))
 
         go_dynamic = False
         resume_from = page_num
@@ -596,37 +553,34 @@ async def _pages_stage(fetcher, url, is_houzz, max_pages, start_page=1):
     if dynamic_from and not (job.stop_event and job.stop_event.is_set()):
         if dynamic_from < start_page:
             _log(f"  Clicking through pages {dynamic_from}-{start_page - 1} to reach page {start_page}...")
-        next_selector = recipe["next_page_selector"] if recipe else ""
-        pages = fetcher.iter_dynamic_pages(url, start_page=dynamic_from,
-                                           next_selector=next_selector, with_page=True)
+        pages = fetcher.iter_dynamic_pages(url, start_page=dynamic_from)
         stale = 0
         try:
-            async for num, dhtml, tab in pages:
+            async for num, dhtml in pages:
                 await _await_unpause()
                 if job.stop_event and job.stop_event.is_set():
                     break
                 if max_pages and num > max_pages:
                     _log(f"  Reached page limit ({max_pages})")
                     break
-                dres = await _read_list(dhtml, url)
+                dres = await asyncio.to_thread(sd.analyze_list, dhtml, url, chrome)
                 chrome |= dres["chrome_hosts"]
                 added = 0
                 if num < start_page:
                     added = len(dres["records"])
                     _log(f"  Page {num}: {added} companies (skipping to page {start_page})")
                 else:
-                    before = len(cards)
-                    added = _add(dres["records"])
-                    if click_mode and added:
-                        await _open_companies(fetcher, tab, url, num, recipe, cards[before:])
+                    for c in dres["records"]:
+                        key = c["profile_url"] or ("name:" + (c.get("name") or "").lower())
+                        if key not in seen_keys:
+                            seen_keys.add(key)
+                            cards.append(c)
+                            added += 1
                     _log(f"  Page {num}: {added} new companies (Total: {len(cards)})")
                 job.progress = _page_progress(num)
                 stale = stale + 1 if (added == 0 and num >= start_page) else 0
                 if stale >= 3:
                     _log("  3 stale pages in a row - stopping")
-                    break
-                if max_pages and num >= max_pages:
-                    _log(f"  Reached page limit ({max_pages})")
                     break
         except Exception as e:
             _log(f"  Dynamic pagination error: {type(e).__name__}: {e}")
@@ -636,36 +590,7 @@ async def _pages_stage(fetcher, url, is_houzz, max_pages, start_page=1):
     return cards, chrome
 
 
-async def _open_companies(fetcher, tab, url, num, recipe, new_cards):
-    """For directories without profile links: click each company and keep what opens."""
-    job = J()
-    card_sel, open_sel = recipe["card_selector"], recipe["open_selector"]
-    next_sel = recipe["next_page_selector"]
-    opened_count = 0
-    for c in new_cards:
-        await _await_unpause()
-        if job.stop_event and job.stop_event.is_set():
-            return
-        opened = await fetcher.open_card(tab, card_sel, open_sel, c["name"])
-        if opened == "lost" and await fetcher.restore_list(tab, url, num, next_sel):
-            opened = await fetcher.open_card(tab, card_sel, open_sel, c["name"])
-        if not opened or opened == "lost":
-            _log(f"    could not open: {c['name']}")
-            continue
-        address, detail = opened
-        if sd.reg_domain(address) != sd.reg_domain(url):
-            if sd.valid_website(address):          # the click went straight to the company's site
-                c["website"] = address
-        else:
-            c["detail_url"], c["detail_html"] = address, detail
-        opened_count += 1
-        _log(f"    opened {opened_count}/{len(new_cards)}: {c['name']}")
-    # coming back may have reset the list: return to this page before clicking Next
-    if new_cards and not await fetcher.has_card(tab, card_sel, new_cards[-1]["name"]):
-        await fetcher.restore_list(tab, url, num, next_sel)
-
-
-async def _profiles_stage(fetcher, cards, list_url, fast, chrome, use_ai=False):
+async def _profiles_stage(fetcher, cards, list_url, fast, chrome):
     job = J()
     by_url = {c["profile_url"]: c for c in cards if c["profile_url"]}
     done_count = 0
@@ -690,39 +615,12 @@ async def _profiles_stage(fetcher, cards, list_url, fast, chrome, use_ai=False):
     if direct:
         _log(f"  {len(direct)} companies already show website on list page")
 
-    # Let the AI see two company pages and say where the details are
-    pattern, reveal, ready = None, "", {}
-    if use_ai and not (job.stop_event and job.stop_event.is_set()):
-        samples = []
-        for c in [c for c in need if c.get("detail_html") or c["profile_url"]][:6]:
-            if c.get("detail_html"):
-                samples.append((c["name"], c.get("detail_url") or list_url, c["detail_html"]))
-            else:
-                html = await fetcher.fetch(c["profile_url"])
-                if html:
-                    ready[c["profile_url"]] = html
-                    samples.append((c["name"], c["profile_url"], html))
-            if len(samples) == 2:
-                break
-        pattern = await ai_pattern.learn_profile(samples, _log)
-        # a "Show website" button is only worth clicking if it really shows more
-        if pattern and pattern["reveal_selector"] and samples and samples[0][1] in ready:
-            name, page_url, plain = samples[0]
-            shown = await fetcher.fetch_browser(page_url, click_selector=pattern["reveal_selector"])
-            if shown:
-                a = ai_pattern.apply_profile(plain, page_url, pattern, name, chrome)
-                b = ai_pattern.apply_profile(shown, page_url, pattern, name, chrome)
-                if any(b[k] and not a[k] for k in ("website", "emails", "phone")):
-                    reveal = pattern["reveal_selector"]
-                    ready.clear()
-                    _log("  Details are hidden behind a button - clicking it on every company page")
-
     async def work(c):
         nonlocal done_count
         await _await_unpause()
         if job.stop_event and job.stop_event.is_set():
             return
-        if not c["profile_url"] and not c.get("detail_html"):
+        if not c["profile_url"]:
             rec = {"name": c["name"], "page_url": list_url, "website": c.get("website", ""),
                    "emails": list(c.get("emails") or []), "state": c.get("state", ""),
                    "license": "", "website_source": "listing page" if c.get("website") else ""}
@@ -734,25 +632,14 @@ async def _profiles_stage(fetcher, cards, list_url, fast, chrome, use_ai=False):
             done_count += 1
             return
 
-        if c.get("detail_html"):                 # opened by clicking on the list page
-            page_url, html = c.get("detail_url") or list_url, c["detail_html"]
-        else:
-            page_url = c["profile_url"]
-            if reveal:
-                html = await fetcher.fetch_browser(page_url, click_selector=reveal)
-            else:
-                html = ready.pop(page_url, None) or await fetcher.fetch(page_url)
-                if not html:
-                    html = await fetcher.fetch_browser(page_url)
+        html = await fetcher.fetch(c["profile_url"])
+        if not html:
+            html = await fetcher.fetch_browser(c["profile_url"])
         if not html:
             done_count += 1
             return
 
-        rec = await asyncio.to_thread(extract_all, html, page_url, fast, c.get("name", ""), chrome)
-        if pattern:
-            found = await asyncio.to_thread(ai_pattern.apply_profile, html, page_url, pattern,
-                                            c.get("name", ""), chrome)
-            _merge_found(rec, found, fast)
+        rec = await asyncio.to_thread(extract_all, html, c["profile_url"], fast, c.get("name", ""), chrome)
         src = "company page" if rec.get("website") else ""
         if not rec.get("website") and c.get("website"):
             rec["website"], src = c["website"], "listing page"
@@ -772,22 +659,6 @@ async def _profiles_stage(fetcher, cards, list_url, fast, chrome, use_ai=False):
             async with sem:
                 await work(c)
         await asyncio.gather(*(limited(c) for c in need))
-
-
-def _merge_found(rec: dict, found: dict, fast: bool):
-    """What the AI pattern points at comes first; the normal engine fills the rest."""
-    if found["website"]:
-        rec["website"] = found["website"]
-    emails = clean_emails(found["emails"])
-    if emails:
-        rec["emails"] = dedupe_emails(emails + list(rec.get("emails") or []))
-    if found["phone"]:
-        if fast:
-            rec["phone"] = found["phone"]
-        else:
-            digits = re.sub(r"\D", "", found["phone"])
-            rec["phones"] = [found["phone"]] + [p for p in rec.get("phones") or []
-                                                if re.sub(r"\D", "", p) != digits]
 
 
 def _drop_shared_emails(min_hits: int = 3, min_total: int = 6):
@@ -817,7 +688,7 @@ def _drop_shared_emails(min_hits: int = 3, min_total: int = 6):
         _log(f"Removed {removed} shared email(s) that appeared across multiple companies (not a real contact)")
 
 
-def _deduplicate(list_url: str = ""):
+def _deduplicate():
     job = J()
     if not job.results:
         return
@@ -825,8 +696,6 @@ def _deduplicate(list_url: str = ""):
     unique = []
     for rec in job.results:
         url_key = (rec.get("page_url") or "").strip().lower()
-        if url_key == list_url.strip().lower():
-            url_key = ""     # no page of its own: many companies share the list's address
         name_key = (rec.get("name") or "").strip().lower()
         key = url_key or name_key
         if not key or key not in seen:

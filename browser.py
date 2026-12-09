@@ -117,60 +117,6 @@ _SHOW_ALL_JS = r"""() => {
 }"""
 
 
-# Clicking on the AI's suggestion must only ever open or reveal something - never send a form,
-# sign up, pay or delete. Marks the element with data-hm-open="1" and says what it did.
-_MARK_OPEN_JS = r"""([cardSel, openSel, name]) => {
-  const norm = s => (s || '').replace(/\s+/g, ' ').trim().toLowerCase();
-  document.querySelectorAll('[data-hm-open]').forEach(e => e.removeAttribute('data-hm-open'));
-  let el = null;
-  try {
-    if (cardSel) {
-      const card = [...document.querySelectorAll(cardSel)].find(c => norm(c.textContent).includes(norm(name)));
-      if (!card) return 'none';
-      el = openSel ? (card.querySelector(openSel) || (card.matches(openSel) ? card : null)) : card;
-    } else {
-      el = document.querySelector(openSel);
-    }
-  } catch (e) { return 'none'; }
-  if (!el) return 'none';
-  const ctl = el.closest('button, input, a, [role=button]') || el;
-  const label = norm(ctl.innerText || ctl.value || ctl.getAttribute('aria-label'));
-  if (ctl.closest('form') && (ctl.tagName === 'INPUT' || (ctl.tagName === 'BUTTON' && ctl.type !== 'button'))) return 'unsafe';
-  if (label.length < 40 && /\b(send|submit|buy|pay|order|checkout|subscribe|register|sign ?up|log ?in|sign ?in|delete|remove|report|claim|unsubscribe)\b/.test(label)) return 'unsafe';
-  el.setAttribute('data-hm-open', '1');
-  el.scrollIntoView({block: 'center'});
-  return 'ok';
-}"""
-
-# Remember what is visible now, so that whatever a click opens (popup, drawer, expanded row) can be read
-_SNAPSHOT_JS = r"""() => { for (const e of document.body.querySelectorAll('*'))
-  e.setAttribute('data-hm-vis', e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden' ? '1' : '0'); }"""
-
-_REVEALED_JS = r"""() => {
-  const out = [];
-  for (const e of document.body.querySelectorAll('*')) {
-    if (e.getAttribute('data-hm-vis') === '1') continue;
-    if (!e.getClientRects().length || getComputedStyle(e).visibility === 'hidden') continue;
-    if (!out.some(o => o.contains(e))) out.push(e);
-  }
-  const text = out.map(e => e.innerText || '').join(' ').trim();
-  return text.length < 15 ? '' : out.map(e => e.outerHTML).join('\n');
-}"""
-
-# A Next control chosen by the AI pattern
-_MARK_NEXT_JS = r"""(sel) => {
-  let list = [];
-  try { list = [...document.querySelectorAll(sel)]; } catch (e) { return false; }
-  const el = list.find(e => e.getClientRects().length && !e.disabled && e.getAttribute('aria-disabled') !== 'true'
-      && !/disabled/i.test(String(e.className) + ' ' + String(e.parentElement && e.parentElement.className)));
-  if (!el) return false;
-  document.querySelectorAll('[data-hm-next]').forEach(e => e.removeAttribute('data-hm-next'));
-  el.setAttribute('data-hm-next', '1');
-  el.scrollIntoView({block: 'center'});
-  return true;
-}"""
-
-
 class PageFetcher:
     """
     Fetches web pages at full speed.
@@ -305,21 +251,10 @@ class PageFetcher:
                 await asyncio.sleep(0.3)
         return None
 
-    async def fetch_browser(self, url: str, scroll: bool = True, click_selector: str = "") -> str | None:
-        """Full browser fetch — waits for JS content, then scrolls down for lazy-loaded parts.
-        click_selector: a "Show website / Show phone" button to click before reading."""
+    async def fetch_browser(self, url: str, scroll: bool = True) -> str | None:
+        """Full browser fetch — waits for JS content, then scrolls down for lazy-loaded parts."""
         async with self._browser_sem:
-            return await self._fetch_browser(url, scroll, click_selector)
-
-    async def _click_reveal(self, page, selector: str) -> str | None:
-        try:
-            if await page.evaluate(_MARK_OPEN_JS, ["", selector, ""]) != "ok":
-                return None
-            await page.click('[data-hm-open="1"]', timeout=4000)
-            await page.wait_for_timeout(1200)
-            return await page.content()
-        except Exception:
-            return None
+            return await self._fetch_browser(url, scroll)
 
     async def _wait_until_settled(self, page, max_ms: int = 12000):
         """JavaScript sites fill the page after it 'loads': wait until links/text stop growing."""
@@ -357,7 +292,7 @@ class PageFetcher:
         except Exception:
             return None
 
-    async def _fetch_browser(self, url: str, scroll: bool = True, click_selector: str = "") -> str | None:
+    async def _fetch_browser(self, url: str, scroll: bool = True) -> str | None:
         if not self._browser:
             async with self._browser_lock:
                 if not self._browser:
@@ -381,8 +316,6 @@ class PageFetcher:
                 if not _is_blocked(html) and len(html) > 1000:
                     if scroll:
                         html = await self._scroll_and_get(page) or html
-                    if click_selector:
-                        html = await self._click_reveal(page, click_selector) or html
                     return html
 
             # Final attempt — grab whatever is there (but never an error page)
@@ -448,121 +381,12 @@ class PageFetcher:
             return False, ""
         return True, text
 
-    async def open_card(self, page, card_selector: str, open_selector: str, name: str):
-        """
-        Click one company on the open list page, read what it shows, and come back.
-        Returns (address, html) - html of the new page, or of the popup / panel that appeared.
-        "lost" = that company is not on the page (any more); None = nothing opened.
-        """
-        try:
-            await page.evaluate(_SNAPSHOT_JS)
-            status = await page.evaluate(_MARK_OPEN_JS, [card_selector, open_selector, name])
-            if status != "ok":
-                return "lost" if status == "none" else None
-        except Exception:
-            return None
-        before = page.url
-        popups = []
-        def on_popup(tab):
-            popups.append(tab)
-
-        page.on("popup", on_popup)
-        try:
-            try:
-                await page.click('[data-hm-open="1"]', timeout=4000)
-            except Exception:
-                await page.evaluate("() => { const e = document.querySelector('[data-hm-open]'); if (e) e.click(); }")
-            for _ in range(16):                       # up to ~8 s for something to open
-                await page.wait_for_timeout(500)
-                if popups:
-                    tab = popups[0]
-                    try:
-                        await tab.wait_for_load_state("domcontentloaded", timeout=15000)
-                        return tab.url, await tab.content()
-                    finally:
-                        await tab.close()
-                try:
-                    if page.url.split("#")[0] != before.split("#")[0] or (page.url != before and "#" in page.url):
-                        await self._wait_until_settled(page)
-                        opened = page.url, await page.content()
-                        await page.go_back(wait_until="domcontentloaded")
-                        await self._wait_until_settled(page)
-                        return opened
-                    if await page.evaluate(_REVEALED_JS):
-                        await self._wait_until_settled(page, 5000)
-                        html = await page.evaluate(_REVEALED_JS)
-                        await page.keyboard.press("Escape")
-                        await page.evaluate(r"""() => { const b = [...document.querySelectorAll(
-                            '[aria-label="Close" i], .modal .close, .modal .btn-close, [class*="modal-close"], [class*="close-button"]')]
-                            .find(e => e.getClientRects().length); if (b) b.click(); }""")
-                        await page.wait_for_timeout(400)
-                        return before, f"<html><body>{html}</body></html>"
-                except Exception:
-                    continue                          # page is navigating
-            return None
-        except Exception:
-            return None
-        finally:
-            page.remove_listener("popup", on_popup)
-
-    async def has_card(self, page, card_selector: str, name: str) -> bool:
-        try:
-            return await page.evaluate(_MARK_OPEN_JS, [card_selector, "", name]) != "none"
-        except Exception:
-            return False
-
-    async def _click_next(self, page, num: int, next_selector: str = "") -> bool:
-        """Click to the following page of the list; True when the list changed."""
-        tries = (["ai"] if next_selector else []) + ["rules"]
-        for how_to in tries:
-            before = await page.evaluate(_LINKS_SIG_JS)
-            text_before = await page.evaluate("() => document.body.innerText")
-            if how_to == "ai":
-                if not await page.evaluate(_MARK_NEXT_JS, next_selector):
-                    continue
-                how = "clicked"
-            else:
-                how = await page.evaluate(_CLICK_NEXT_JS, num)
-            if how.startswith("clicked"):
-                try:
-                    await page.click('[data-hm-next="1"]', timeout=5000)
-                except Exception:
-                    await page.evaluate("() => { const e = document.querySelector('[data-hm-next]'); if (e) e.click(); }")
-            else:
-                await page.evaluate("() => window.scrollTo(0, document.body.scrollHeight)")
-            for _ in range(40):                       # up to ~20 s for the next companies to appear
-                await page.wait_for_timeout(500)
-                try:
-                    now = await page.evaluate(_LINKS_SIG_JS)
-                    # lists without any links (cards opened by click) only change their text
-                    if now != before or (next_selector and await page.evaluate("() => document.body.innerText") != text_before):
-                        await page.wait_for_timeout(800)
-                        return True
-                except Exception:
-                    continue                          # page is reloading
-        return False
-
-    async def restore_list(self, page, url: str, num: int, next_selector: str = "") -> bool:
-        """After coming back from a company the list may have jumped to page 1: go to page `num` again."""
-        try:
-            await page.goto(url, wait_until="domcontentloaded", timeout=config.REQUEST_TIMEOUT * 1000 * 2)
-            await self._wait_until_settled(page)
-            for n in range(1, num):
-                if not await self._click_next(page, n, next_selector):
-                    return False
-            return True
-        except Exception:
-            return False
-
-    async def iter_dynamic_pages(self, url: str, start_page: int = 1, max_steps: int = 2000,
-                                 next_selector: str = "", with_page: bool = False):
+    async def iter_dynamic_pages(self, url: str, start_page: int = 1, max_steps: int = 2000):
         """
         Any list that changes only through JavaScript: clicks the next page number,
         'Next' or 'Load more', or scrolls down for endless lists - like a visitor.
         Yields (page_num, html) after every step that changed the list.
         Steps before `start_page` are done but not yielded (resume).
-        next_selector: the Next control found by the AI pattern (tried first).
-        with_page=True yields (page_num, html, page) so the caller can open companies.
         """
         import logging
         log = logging.getLogger("hm.dynamic")
@@ -610,24 +434,44 @@ class PageFetcher:
                         break
                 if changed:
                     await self._wait_until_settled(page)
-                    html = await page.content()
-                    yield (max(1, start_page), html, page) if with_page else (max(1, start_page), html)
+                    yield max(1, start_page), await page.content()
                     return
 
             num = 1
             if num >= start_page:
                 log.info("Yielding page %d (initial)", num)
-                html = await page.content()
-                yield (num, html, page) if with_page else (num, html)
-            for _ in range(max_steps):
-                if not await self._click_next(page, num, next_selector):
+                yield num, await page.content()
+            for step in range(max_steps):
+                before = await page.evaluate(_LINKS_SIG_JS)
+                how = await page.evaluate(_CLICK_NEXT_JS, num)
+                log.info("Step %d: CLICK_NEXT(%d) = %s", step, num, how[:40])
+                if how.startswith("clicked"):
+                    try:
+                        await page.click('[data-hm-next="1"]', timeout=5000)
+                    except Exception:
+                        log.info("Playwright click failed, trying JS click")
+                        await page.evaluate("() => { const e = document.querySelector('[data-hm-next]'); if (e) e.click(); }")
+                else:
+                    log.info("No click target, scrolling instead")
+                    await page.evaluate("() => window.scrollTo(0, document.body.scrollHeight)")
+                changed = False
+                for _ in range(40):            # up to ~20 s for the next companies to appear
+                    await page.wait_for_timeout(500)
+                    try:
+                        now = await page.evaluate(_LINKS_SIG_JS)
+                    except Exception:
+                        continue
+                    if now != before:
+                        changed = True
+                        break
+                if not changed:
                     log.info("No change detected after click/scroll — stopping")
                     return
+                await page.wait_for_timeout(800)
                 num += 1
                 if num >= start_page:
                     log.info("Yielding page %d", num)
-                    html = await page.content()
-                    yield (num, html, page) if with_page else (num, html)
+                    yield num, await page.content()
         finally:
             try:
                 await page.close()
